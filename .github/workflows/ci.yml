@@ -1,0 +1,29 @@
+# The local mirror of `npm run preflight`: typecheck and the unit tests. There is
+# no build step, because pi loads the TypeScript source directly.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # pi requires Node >= 22.19; the oldest and newest supported lines are both covered.
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - run: npx tsc
+      - run: node --test test/*.test.ts
+      - run: npx prettier --check src test
