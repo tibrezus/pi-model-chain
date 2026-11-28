@@ -1,0 +1,56 @@
+{
+  "name": "@tibrezus/pi-model-chain",
+  "version": "0.1.0",
+  "description": "Model chains for the pi coding agent: ordered fallback when a model is unavailable or too slow, usable as subagent models",
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "check": "tsc",
+    "test": "node --test test/*.test.ts",
+    "preflight": "npm run check && npm test && npm run format:check",
+    "format:check": "npx --yes prettier@3 --check src test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": ">=1.6.0",
+    "@earendil-works/pi-coding-agent": ">=1.6.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "^1.6.1",
+    "@earendil-works/pi-coding-agent": "^1.6.1",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "prettier": "^3"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "subagents",
+    "model-fallback",
+    "failover"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tibrezus/pi-model-chain.git"
+  },
+  "homepage": "https://github.com/tibrezus/pi-model-chain#readme",
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  }
+}
