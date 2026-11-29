@@ -34,7 +34,7 @@ import type {
   SimpleStreamOptions,
   TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { createAssistantMessageEventStream, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ModelRegistry, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
@@ -47,7 +47,9 @@ import {
   type ChainConfig,
   type Member,
 } from "./chain.ts";
-import { runChain, type CandidateSource, type ChainEvent, type ChainOutcome, type ChainStream } from "./failover.ts";
+import { runChain, type CandidateSource, type ChainOutcome, type ChainStream } from "./failover.ts";
+import { publishChainRows } from "./converge.ts";
+import { findMember, rowsFor } from "./rows.ts";
 
 /**
  * Module scope on purpose. Pi runs a subagent as a child session in the same
@@ -93,43 +95,6 @@ function loadChains(cwd: string, trusted: boolean): { chains: Map<string, ChainC
     }
   }
   return { chains, invalid };
-}
-
-function findMember(member: Member, registry: ModelRegistry): Model<Api> | undefined {
-  return registry.find(member.provider, member.modelId);
-}
-
-function resolvedMembers(chain: ChainConfig, registry: ModelRegistry): Model<Api>[] {
-  return chain.members.flatMap((member) => findMember(member, registry) ?? []);
-}
-
-/** Every member's limits must hold, since any of them may answer. */
-function chainModel(name: string, members: Model<Api>[]): ProviderModelConfig {
-  const levels = new Set(members.flatMap(getSupportedThinkingLevels));
-  return {
-    id: name,
-    name,
-    input: members[0]!.input.filter((modality) => members.every((member) => member.input.includes(modality))),
-    cost: members[0]!.cost,
-    reasoning: members.some((member) => member.reasoning),
-    // pi only offers a level the model maps, so members that support it are mapped.
-    thinkingLevelMap: Object.fromEntries([...levels].map((level) => [level, level])),
-    contextWindow: Math.min(...members.map((member) => member.contextWindow)),
-    maxTokens: Math.min(...members.map((member) => member.maxTokens)),
-  };
-}
-
-/** Stands in while no member resolves, so a configured chain name still exists to select. */
-function pendingModel(name: string): ProviderModelConfig {
-  return {
-    id: name,
-    name,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    reasoning: true,
-    contextWindow: 128_000,
-    maxTokens: 16_384,
-  };
 }
 
 /** An unresolvable member has no model to describe itself with; the id is all that is known. */
@@ -228,64 +193,56 @@ function sinkFor(
 type Notify = (message: string, type: "info" | "warning" | "error") => void;
 
 export default function (pi: ExtensionAPI) {
+  function streamChain(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions | undefined) {
+    const out = createAssistantMessageEventStream();
+    const chain = chains.get(model.id);
+    if (!chain || !registry) {
+      out.push({ type: "error", reason: "error", error: failedMessage(model, `Chain ${model.id} is not configured`) });
+      out.end();
+      return out;
+    }
+    const run = runChain(chain.members, registrySource(registry, context, options), sinkFor(model, out), chain, cooldowns, {
+      signal: options?.signal,
+    });
+    // A hand-over is the one thing the transcript cannot show, so it is said.
+    void run
+      .then((outcome: ChainOutcome) => announce(notify, model, outcome))
+      .catch((error: unknown) => notify(`chain/${model.id}: ${error instanceof Error ? error.message : String(error)}`, "error"));
+    return out;
+  }
+
   let chains = new Map<string, ChainConfig>();
   let registry: ModelRegistry | undefined;
   let notify: Notify = () => undefined;
 
-  function register(): void {
+  /** Replace the chain provider's models. The stream handler is bound once and reads `registry` at request time. */
+  function registerProvider(_name: string, models: ProviderModelConfig[]): void {
     pi.registerProvider(PROVIDER, {
       name: "Chains",
       // pi requires these; each member uses its own endpoint and key.
       baseUrl: PROVIDER,
       api: PROVIDER,
       apiKey: PROVIDER,
-      models: [...chains.keys()].map((name) => {
-        const chain = chains.get(name)!;
-        const members = registry ? resolvedMembers(chain, registry) : [];
-        return members.length > 0 ? chainModel(name, members) : pendingModel(name);
-      }),
-      streamSimple: (model, context, options) => {
-        const out = createAssistantMessageEventStream();
-        const chain = chains.get(model.id);
-        if (!chain || !registry) {
-          out.push({ type: "error", reason: "error", error: failedMessage(model, `Chain ${model.id} is not configured`) });
-          out.end();
-          return out;
-        }
-        // The stream may finish after this session is gone (a subagent's parent moved on);
-        // a notice for a dead session is dropped rather than thrown.
-        const notifyHere = notify;
-        const run = runChain(chain.members, registrySource(registry, context, options), sinkFor(model, out), chain, cooldowns, {
-          signal: options?.signal,
-        });
-        void run
-          .then((outcome: ChainOutcome) => announce(notifyHere, model, outcome))
-          .catch((error: unknown) =>
-            notifyHere(`chain/${model.id}: ${error instanceof Error ? error.message : String(error)}`, "error"),
-          );
-        return out;
-      },
+      models,
+      streamSimple: streamChain,
     });
   }
 
   // pi restores a resumed session's model before session_start, so every name exists first.
   chains = loadChains(process.cwd(), true).chains;
-  if (chains.size > 0) register();
+  if (chains.size > 0) registerProvider(PROVIDER, rowsFor(chains, { find: () => undefined }));
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
     registry = ctx.modelRegistry;
     const loaded = loadChains(ctx.cwd, ctx.isProjectTrusted());
     chains = loaded.chains;
-    const missing = [...chains.values()]
-      .flatMap((chain) => chain.members)
-      .filter((member) => !findMember(member, ctx.modelRegistry))
-      .map(memberKey);
     // A subagent has no UI of its own; its hand-overs are in its transcript, which the
     // parent's fleet view shows, so only a session with a UI is told.
     notify = ctx.hasUI ? (message, type) => ctx.ui.notify(message, type) : () => undefined;
+    // Placeholders, then the refresh, then rows against the settled registry (#3).
+    const missing = await publishChainRows(chains, ctx.modelRegistry, PROVIDER, { registerProvider });
     if (missing.length > 0) notify(`Chains cannot find models yet: ${missing.join(", ")}`, "warning");
     if (loaded.invalid.length > 0) notify(`Chains ignored invalid config: ${loaded.invalid.join(", ")}`, "warning");
-    register();
   });
 }
 
